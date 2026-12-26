@@ -224,3 +224,6 @@ __marimo__/
 
 # data folder
 data/
+images/
+Attentive-Convolution/
+models/
