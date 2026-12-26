@@ -7,6 +7,7 @@ than one score. The test photos are never used here.
 As in Nour's notebook, only the new last layer learns, for up to 30 epochs, and the training stops
 after 4 epochs without a better validation loss. The score of a fold is its best validation accuracy.
 """
+import copy
 import time
 
 import numpy as np
@@ -15,8 +16,8 @@ import torch
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from torch.utils.data import DataLoader, Subset
 
-from utils.training import (AUGMENTATIONS, CLASSES, PATIENCE, RESULTS_DIR, SEED, _save,
-                            build_model, load_photos, run_epoch)
+from utils.training import (AUGMENTATIONS, CLASSES, MODELS_DIR, PATIENCE, RESULTS_DIR, SEED, _save,
+                            build_model, load_photos, make_loader, run_epoch)
 
 FOLDS = 3
 EPOCHS = 30
@@ -55,9 +56,14 @@ def _csv_path(model_name, augmentation, results_dir):
     return results_dir / f"cv_{model_name}_{augmentation}.csv"
 
 
+def _head_path(model_name, augmentation, setting, fold, models_dir):
+    # Only the last layer learns, so it is the only part we need to save
+    return models_dir / f"cv_{model_name}_{augmentation}_{setting}_fold{fold}_head.pth"
+
+
 def _train_fold(model_name, augmentation, fold, batch, lr, early_stop,
                 workers=4, max_batches=None, max_epochs=None):
-    """Train on two parts, validate on the third. Returns one row per epoch."""
+    """Train on two parts, validate on the third. Returns one row per epoch and the best last layer."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     train_photos = load_photos(AUGMENTATIONS[augmentation]["train"])
     val_photos = load_photos(AUGMENTATIONS[augmentation]["test"])
@@ -91,7 +97,7 @@ def _train_fold(model_name, augmentation, fold, batch, lr, early_stop,
     train_loader = loader(train_photos, train_idx, True, workers)
     val_loader = loader(val_photos, val_idx, False, min(2, workers))
 
-    rows, best, wait = [], float("inf"), 0
+    rows, best, wait, best_head = [], float("inf"), 0, None
     for epoch in range(1, (max_epochs or EPOCHS) + 1):
         start = time.time()
         train_loss, train_acc = run_epoch(model, train_loader, weights, device, optimizer)
@@ -100,15 +106,16 @@ def _train_fold(model_name, augmentation, fold, batch, lr, early_stop,
                          train_acc=train_acc, val_acc=val_acc, seconds=round(time.time() - start, 1)))
         print(f"    epoch {epoch}: train {train_acc:.3f} | val {val_acc:.3f} | val loss {val_loss:.4f}", flush=True)
         if val_loss < best:
-            best, wait = val_loss, 0
+            best, wait, best_head = val_loss, 0, copy.deepcopy(head.state_dict())
         else:
             wait += 1
             if early_stop and wait >= PATIENCE:
                 break
-    return rows
+    return rows, best_head
 
 
-def cross_validate(model_name, augmentation, settings=("base",), results_dir=RESULTS_DIR, **quick):
+def cross_validate(model_name, augmentation, settings=("base",), results_dir=RESULTS_DIR,
+                   models_dir=MODELS_DIR, **quick):
     """Cross-validate one model with one augmentation, for each of the settings.
 
     Safe to run again: the results are saved after every fold, and finished folds are skipped.
@@ -123,7 +130,9 @@ def cross_validate(model_name, augmentation, settings=("base",), results_dir=RES
                 print(f"{name}: already done")
                 continue
             print(name, flush=True)
-            rows = _train_fold(model_name, augmentation, fold, **SETTINGS[setting], **quick)
+            rows, best_head = _train_fold(model_name, augmentation, fold, **SETTINGS[setting], **quick)
+            _save(_head_path(model_name, augmentation, setting, fold + 1, models_dir),
+                  lambda tmp: torch.save(best_head, tmp))
             new = pd.DataFrame(rows)
             new.insert(0, "setting", setting)
             results = new if results.empty else pd.concat([results, new], ignore_index=True)
@@ -150,6 +159,39 @@ def cv_table(results_dir=RESULTS_DIR):
     table["average"] = folds.mean(axis=1)
     table["spread (std)"] = folds.std(axis=1)
     return table.round(2)
+
+
+def best_setting(model_name, augmentation, results_dir=RESULTS_DIR):
+    """The setting with the highest average validation accuracy, chosen the way Nour did."""
+    table = cv_table(results_dir).xs((model_name, augmentation), level=("model", "augmentation"))
+    table = table[[SETTINGS[setting]["early_stop"] for setting in table.index]]
+    best = table["average"].idxmax()
+    print(f"Best of {', '.join(table.index)}: {best} ({table.loc[best, 'average']:.2f}%)")
+    return best
+
+
+@torch.no_grad()
+def test_fold(model_name, augmentation, setting, fold=1, part="test",
+              models_dir=MODELS_DIR, workers=2, **quick):
+    """Test the model of one fold on the test photos. Returns its answers and the true classes.
+
+    Nour tested the model of the first fold, so that is the default here too.
+    """
+    path = _head_path(model_name, augmentation, setting, fold, models_dir)
+    if not path.exists():
+        print(f"The model of {setting}, fold {fold} was not saved, so it is trained again first")
+        with torch.enable_grad():
+            _, best_head = _train_fold(model_name, augmentation, fold - 1, **SETTINGS[setting], **quick)
+        _save(path, lambda tmp: torch.save(best_head, tmp))
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model, head, _ = build_model(model_name)
+    head.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+    model.to(device).eval()
+    answers, truth = [], []
+    for x, y in make_loader(part, augmentation, workers, quick.get("max_batches")):
+        answers.append(model(x.to(device)).argmax(1).cpu())
+        truth.append(y)
+    return torch.cat(answers).numpy(), torch.cat(truth).numpy()
 
 
 def plot_cv(results, title):
