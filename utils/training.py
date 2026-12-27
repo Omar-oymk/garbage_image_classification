@@ -98,7 +98,7 @@ def make_loader(part, augmentation, workers=4, max_batches=None):
     idx = get_split(photos.targets)[part]
     if max_batches:                                    # for quick checks only
         idx = np.random.default_rng(SEED).permutation(idx)[:max_batches * BATCH_SIZE]
-    return DataLoader(Subset(photos, idx), batch_size=BATCH_SIZE, shuffle=training,
+    return DataLoader(Subset(photos, idx), batch_size=BATCH_SIZE, shuffle=training,     # type: ignore
                       num_workers=workers, persistent_workers=workers > 0,
                       pin_memory=torch.cuda.is_available())
 
@@ -216,7 +216,7 @@ def fine_tune(model_name, augmentation, workers=4, max_batches=None, max_epochs=
         print(f"Stage {stage}: {sum(p.numel() for p in learning):,} parameters learn")
 
         best, wait, best_weights = float("inf"), 0, None
-        for epoch in range(1, (max_epochs or settings["epochs"]) + 1):
+        for epoch in range(1, (max_epochs or settings["epochs"]) + 1):          # type: ignore
             start = time.time()
             train_loss, train_acc = run_epoch(model, train_loader, class_weights, device, optimizer)
             val_loss, val_acc = run_epoch(model, val_loader, class_weights, device)
@@ -234,7 +234,7 @@ def fine_tune(model_name, augmentation, workers=4, max_batches=None, max_epochs=
                     print("  stopped early")
                     break
 
-        model.load_state_dict(best_weights)
+        model.load_state_dict(best_weights)         # type: ignore
         _save(stage_paths[stage], lambda path: torch.save(best_weights, path))
         _save(history_path, lambda path: path.write_text(json.dumps(history, indent=1)))
 
